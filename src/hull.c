@@ -1426,10 +1426,34 @@ static bool b3HullBuilder_HasHull( const b3HullBuilder* b )
 	return v - e + f == 2 && f >= 4;
 }
 
+static bool b3HullBuilder_FitsLimits( const b3HullBuilder* b )
+{
+	int faceCount = 0;
+	int halfEdgeCount = 0;
+
+	for ( const b3QHListNode* node = b->faceList.link.next; node != &b->faceList.link; node = node->next )
+	{
+		const b3QHFace* face = (const b3QHFace*)node;
+		const b3QHHalfEdge* edge = face->edge;
+		do
+		{
+			halfEdgeCount += 1;
+			edge = edge->next;
+		}
+		while ( edge != face->edge );
+
+		faceCount += 1;
+	}
+
+	return faceCount <= B3_MAX_HULL_FACES && halfEdgeCount <= 2 * B3_MAX_HULL_EDGES;
+}
+
 // Build the entire hull. Returns true iff the result satisfies Euler's identity.
 static bool b3HullBuilder_Construct( b3HullBuilder* b, const b3Vec3* points, int pointCount, int maxVertexCount, b3Vec3 origin,
-									 b3Vec3* shiftedPoints )
+									 b3Vec3* shiftedPoints, int* fitCount )
 {
+	*fitCount = 0;
+
 	if ( pointCount < 4 )
 	{
 		return false;
@@ -1448,11 +1472,17 @@ static bool b3HullBuilder_Construct( b3HullBuilder* b, const b3Vec3* points, int
 	}
 
 	int budget = b3ClampInt( maxVertexCount - 4, 0, B3_HULL_MAX_COUNT - 4 );
+	int addedCount = 0;
 
 	b3QHVertex* vertex = b3HullBuilder_NextConflictVertex( b );
 	while ( vertex && budget > 0 )
 	{
 		b3HullBuilder_AddVertexToHull( b, vertex );
+		addedCount += 1;
+		if ( b3HullBuilder_FitsLimits( b ) )
+		{
+			*fitCount = addedCount;
+		}
 		vertex = b3HullBuilder_NextConflictVertex( b );
 		budget -= 1;
 	}
@@ -2147,7 +2177,14 @@ b3HullData* b3CreateHull( const b3Vec3* points, int pointCount, int maxVertexCou
 
 	b3Vec3* shiftedPoints = (b3Vec3*)( work + sizes.offsetShiftedPoints );
 
-	bool ok = b3HullBuilder_Construct( &builder, points, pointCount, clampedMaxCount, origin, shiftedPoints );
+	int fitCount;
+	bool ok = b3HullBuilder_Construct( &builder, points, pointCount, clampedMaxCount, origin, shiftedPoints, &fitCount );
+	if ( ok && b3HullBuilder_FitsLimits( &builder ) == false )
+	{
+		b3HullBuilder_Init( &builder, work, &sizes );
+		ok = b3HullBuilder_Construct( &builder, points, pointCount, 4 + fitCount, origin, shiftedPoints, &fitCount );
+	}
+
 	if ( ok == false )
 	{
 		b3Free( work, sizes.totalBytes );
