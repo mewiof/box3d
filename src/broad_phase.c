@@ -141,7 +141,7 @@ static inline void b3PrefetchHash( b3HashSet* set, uint32_t hash )
 
 // The shape pair gauntlet. Everything here is a property of the pair, not of a compound child,
 // so a compound runs it once for the whole pair.
-static bool b3ShouldCreatePair( b3World* world, int shapeIdA, int shapeIdB )
+bool b3ShouldCreatePair( b3World* world, int shapeIdA, int shapeIdB )
 {
 	b3Shape* shapeA = b3Array_Get( world->shapes, shapeIdA );
 	b3Shape* shapeB = b3Array_Get( world->shapes, shapeIdB );

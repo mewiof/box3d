@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: 2025 Erin Catto
 // SPDX-License-Identifier: MIT
 
+#include "body.h"
+#include "broad_phase.h"
 #include "contact.h"
 #include "ctz.h"
 #include "manifold.h"
@@ -118,6 +120,13 @@ static void b3RefreshCache( b3Contact* contact, const b3Shape* shapeA, b3WorldTr
 	{
 		B3_ASSERT( shapeA->type == b3_heightShape );
 		triangleCount = b3QueryHeightFieldTriangles( triangleIndices, triangleCapacity, shapeA->heightField, localBounds );
+
+		b3AABB fieldBounds = shapeA->heightField->aabb;
+		b3Vec3 scale = shapeA->heightField->scale;
+		meshContact->reachesBorder = localBounds.lowerBound.x < fieldBounds.lowerBound.x + scale.x ||
+									 localBounds.upperBound.x > fieldBounds.upperBound.x - scale.x ||
+									 localBounds.lowerBound.z < fieldBounds.lowerBound.z + scale.z ||
+									 localBounds.upperBound.z > fieldBounds.upperBound.z - scale.z;
 	}
 
 	if ( triangleCount == triangleCapacity )
@@ -516,6 +525,398 @@ static int b3ReduceCluster( b3LocalManifoldPoint* points, int count1, b3Vec3 nor
 	return count2;
 }
 
+typedef struct b3NeighborTriangle
+{
+	b3Vec3 normal;
+	int indices[3];
+	bool isVertexCovered[3];
+	bool isEdgeCovered[3];
+} b3NeighborTriangle;
+
+typedef struct b3NeighborContext
+{
+	b3World* world;
+	const b3Shape* shapeA;
+	const b3Shape* shapeB;
+	b3WorldTransform transformA;
+	b3WorldTransform transformB;
+	b3AABB queryBounds;
+	bool enableSpeculative;
+	int minColumn, maxColumn;
+	int minRow, maxRow;
+
+	const b3HeightFieldData* neighbor;
+	b3Transform neighborTransform;
+	b3Matrix3 neighborMatrix;
+	float heightOffset;
+	int columnOffset;
+	int rowOffset;
+
+	b3NeighborTriangle* triangles;
+	int triangleCapacity;
+	int triangleCount;
+	float closestSeparation;
+	bool isSupported;
+	bool isTouching;
+} b3NeighborContext;
+
+static float b3GetMinSeparation( const b3LocalManifold* manifold )
+{
+	float minSeparation = FLT_MAX;
+	for ( int i = 0; i < manifold->pointCount; ++i )
+	{
+		minSeparation = b3MinFloat( minSeparation, manifold->points[i].separation );
+	}
+
+	return minSeparation;
+}
+
+static b3Vec3 b3GetMeanPoint( const b3LocalManifold* manifold )
+{
+	b3Vec3 center = b3Vec3_zero;
+	float separation = 0.0f;
+	for ( int i = 0; i < manifold->pointCount; ++i )
+	{
+		center = b3Add( center, manifold->points[i].point );
+		separation += manifold->points[i].separation;
+	}
+
+	return b3MulSV( 1.0f / manifold->pointCount, b3MulSub( center, 0.5f * separation, manifold->normal ) );
+}
+
+static bool b3IsFaceContact( const b3LocalManifold* manifold, b3Vec3 triangleNormal )
+{
+	if ( manifold->feature != b3_featureHullFace )
+	{
+		return manifold->feature == b3_featureTriangleFace;
+	}
+
+	return b3Dot( triangleNormal, manifold->normal ) > 0.5f || b3GetMinSeparation( manifold ) < -2.0f * B3_LINEAR_SLOP;
+}
+
+static void b3CollideNeighborTriangle( b3NeighborContext* context, b3NeighborTriangle* triangle, const b3Triangle* fieldTriangle )
+{
+	b3Vec3 vertices[3];
+	for ( int i = 0; i < 3; ++i )
+	{
+		vertices[i] = b3Add( b3MulMV( context->neighborMatrix, fieldTriangle->vertices[i] ), context->neighborTransform.p );
+	}
+	triangle->normal = b3MakeNormalFromPoints( vertices[0], vertices[1], vertices[2] );
+
+	b3AABB bounds;
+	bounds.lowerBound = b3Min( vertices[0], b3Min( vertices[1], vertices[2] ) );
+	bounds.upperBound = b3Max( vertices[0], b3Max( vertices[1], vertices[2] ) );
+	if ( b3AABB_Overlaps( context->queryBounds, bounds ) == false )
+	{
+		return;
+	}
+
+	const b3Shape* shapeB = context->shapeB;
+	b3LocalManifoldPoint points[B3_MAX_POINTS_PER_TRIANGLE];
+	b3LocalManifold manifold = { .points = points };
+	b3ContactCache cache = { 0 };
+	if ( shapeB->type == b3_capsuleShape )
+	{
+		b3CollideTriangleAndCapsule( &manifold, B3_MAX_POINTS_PER_TRIANGLE, vertices, &shapeB->capsule, &cache.simplexCache );
+	}
+	else if ( shapeB->type == b3_hullShape )
+	{
+		b3CollideTriangleAndHull( &manifold, B3_MAX_POINTS_PER_TRIANGLE, vertices[0], vertices[1], vertices[2],
+								  fieldTriangle->flags, shapeB->hull, &cache.satCache, context->enableSpeculative );
+	}
+	else
+	{
+		b3CollideTriangleAndSphere( &manifold, B3_MAX_POINTS_PER_TRIANGLE, vertices, &shapeB->sphere );
+	}
+
+	if ( manifold.pointCount == 0 )
+	{
+		return;
+	}
+
+	context->isTouching = true;
+	context->closestSeparation = b3MinFloat( context->closestSeparation, b3GetMinSeparation( &manifold ) );
+
+	const float tolerance = 0.1f * B3_LINEAR_SLOP;
+	b3Vec3 point = b3GetMeanPoint( &manifold );
+	b3Vec3 fieldPoint = b3InvTransformPoint( context->neighborTransform, point );
+	b3Vec3 lowerBound = context->neighbor->aabb.lowerBound;
+	b3Vec3 upperBound = context->neighbor->aabb.upperBound;
+	bool isInside = lowerBound.x + tolerance < fieldPoint.x && fieldPoint.x < upperBound.x - tolerance &&
+					lowerBound.z + tolerance < fieldPoint.z && fieldPoint.z < upperBound.z - tolerance;
+	if ( shapeB->type != b3_sphereShape && ( isInside == false || b3IsFaceContact( &manifold, triangle->normal ) == false ) )
+	{
+		return;
+	}
+
+	context->isSupported = true;
+	for ( int i = 0; i < 3; ++i )
+	{
+		b3Vec3 arm = b3Sub( point, vertices[i] );
+		b3Vec3 edge = b3Sub( vertices[( i + 1 ) % 3], vertices[i] );
+		triangle->isVertexCovered[i] = b3LengthSquared( arm ) > tolerance * tolerance;
+		triangle->isEdgeCovered[i] = b3Dot( arm, b3Normalize( b3Cross( triangle->normal, edge ) ) ) > tolerance;
+	}
+}
+
+static void b3AddNeighborCell( b3NeighborContext* context, int column, int row )
+{
+	const b3HeightFieldData* heightField = context->shapeA->heightField;
+	const b3HeightFieldData* neighbor = context->neighbor;
+	int neighborColumn = column - context->columnOffset;
+	int neighborRow = row - context->rowOffset;
+	if ( neighborColumn < 0 || neighbor->columnCount - 1 <= neighborColumn || neighborRow < 0 ||
+		 neighbor->rowCount - 1 <= neighborRow )
+	{
+		return;
+	}
+
+	int cellIndex = neighborRow * ( neighbor->columnCount - 1 ) + neighborColumn;
+	if ( b3GetHeightFieldMaterialIndices( neighbor )[cellIndex] == B3_HEIGHT_FIELD_HOLE )
+	{
+		return;
+	}
+
+	const uint16_t* heights = b3GetHeightFieldCompressedHeights( heightField );
+	for ( int i = 0; i < 2 && context->triangleCount < context->triangleCapacity; ++i )
+	{
+		b3Triangle triangle = b3GetHeightFieldTriangle( neighbor, 2 * cellIndex + i );
+		int samples[3] = { triangle.i1, triangle.i2, triangle.i3 };
+		b3NeighborTriangle neighborTriangle = { 0 };
+		int sharedCount = 0;
+		bool isConnected = true;
+
+		for ( int j = 0; j < 3; ++j )
+		{
+			neighborTriangle.indices[j] = B3_NULL_INDEX;
+
+			int sampleRow = samples[j] / neighbor->columnCount;
+			int sampleColumn = samples[j] - sampleRow * neighbor->columnCount + context->columnOffset;
+			sampleRow += context->rowOffset;
+			if ( 0 <= sampleColumn && sampleColumn < heightField->columnCount && 0 <= sampleRow &&
+				 sampleRow < heightField->rowCount )
+			{
+				int index = sampleRow * heightField->columnCount + sampleColumn;
+				float height = heightField->scale.y * ( heightField->minHeight + heightField->heightScale * heights[index] );
+				float neighborHeight = triangle.vertices[j].y + context->heightOffset;
+				isConnected = isConnected && b3AbsFloat( neighborHeight - height ) < B3_LINEAR_SLOP;
+				neighborTriangle.indices[j] = index;
+				sharedCount += 1;
+			}
+		}
+
+		if ( isConnected && sharedCount > 0 )
+		{
+			b3CollideNeighborTriangle( context, &neighborTriangle, &triangle );
+			context->triangles[context->triangleCount++] = neighborTriangle;
+		}
+	}
+}
+
+static bool b3NeighborQueryCallback( int proxyId, uint64_t userData, void* context )
+{
+	B3_UNUSED( proxyId );
+
+	b3NeighborContext* neighborContext = context;
+	b3World* world = neighborContext->world;
+	const b3Shape* shapeA = neighborContext->shapeA;
+	const b3Shape* shape = b3Array_Get( world->shapes, (int)userData );
+	if ( shape->type != b3_heightShape || shape->id == shapeA->id ||
+		 b3ShouldCreatePair( world, shape->id, neighborContext->shapeB->id ) == false )
+	{
+		return true;
+	}
+
+	const b3HeightFieldData* heightField = shapeA->heightField;
+	const b3HeightFieldData* neighbor = shape->heightField;
+	b3WorldTransform transformA = neighborContext->transformA;
+	b3WorldTransform transform = b3GetBodyTransform( world, shape->bodyId );
+	b3Vec3 scale = heightField->scale;
+	b3Quat q1 = transformA.q;
+	b3Quat q2 = transform.q;
+	bool isParallel = q1.v.x == q2.v.x && q1.v.y == q2.v.y && q1.v.z == q2.v.z && q1.s == q2.s;
+	if ( isParallel == false || neighbor->clockwise != heightField->clockwise || neighbor->scale.x != scale.x ||
+		 neighbor->scale.z != scale.z )
+	{
+		return true;
+	}
+
+	b3Vec3 offset = b3InvRotateVector( transformA.q, b3SubPos( transform.p, transformA.p ) );
+	int columnOffset = (int)roundf( offset.x / scale.x );
+	int rowOffset = (int)roundf( offset.z / scale.z );
+	if ( b3AbsFloat( offset.x - scale.x * columnOffset ) > B3_LINEAR_SLOP ||
+		 b3AbsFloat( offset.z - scale.z * rowOffset ) > B3_LINEAR_SLOP )
+	{
+		return true;
+	}
+
+	neighborContext->neighbor = neighbor;
+	neighborContext->neighborTransform = b3InvMulWorldTransforms( neighborContext->transformB, transform );
+	neighborContext->neighborMatrix = b3MakeMatrixFromQuat( neighborContext->neighborTransform.q );
+	neighborContext->heightOffset = offset.y;
+	neighborContext->columnOffset = columnOffset;
+	neighborContext->rowOffset = rowOffset;
+
+	int lastColumn = heightField->columnCount - 1;
+	int lastRow = heightField->rowCount - 1;
+	for ( int row = neighborContext->minRow; row <= neighborContext->maxRow; ++row )
+	{
+		for ( int column = neighborContext->minColumn; column <= neighborContext->maxColumn; ++column )
+		{
+			if ( 0 <= row && row < lastRow && 0 <= column && column < lastColumn )
+			{
+				column = lastColumn - 1;
+				continue;
+			}
+
+			b3AddNeighborCell( neighborContext, column, row );
+		}
+	}
+
+	return true;
+}
+
+static void b3CollideNeighbors( b3NeighborContext* context, b3Arena* arena )
+{
+	const b3HeightFieldData* heightField = context->shapeA->heightField;
+	const b3Shape* shapeB = context->shapeB;
+	b3Vec3 scale = heightField->scale;
+	b3Transform transform = b3ToRelativeTransform( context->transformA, b3Pos_zero );
+	b3AABB bounds = b3AABB_Transform( b3InvertTransform( transform ), shapeB->aabb );
+
+	int lastColumn = heightField->columnCount - 1;
+	int lastRow = heightField->rowCount - 1;
+	context->minColumn = b3MaxInt( (int)floorf( ( bounds.lowerBound.x - B3_SPECULATIVE_DISTANCE ) / scale.x ) - 1, -1 );
+	context->maxColumn = b3MinInt( (int)floorf( ( bounds.upperBound.x + B3_SPECULATIVE_DISTANCE ) / scale.x ) + 1, lastColumn );
+	context->minRow = b3MaxInt( (int)floorf( ( bounds.lowerBound.z - B3_SPECULATIVE_DISTANCE ) / scale.z ) - 1, -1 );
+	context->maxRow = b3MinInt( (int)floorf( ( bounds.upperBound.z + B3_SPECULATIVE_DISTANCE ) / scale.z ) + 1, lastRow );
+
+	int columnCount = context->maxColumn - context->minColumn + 1;
+	int rowCount = context->maxRow - context->minRow + 1;
+	bool isInside =
+		0 <= context->minColumn && context->maxColumn < lastColumn && 0 <= context->minRow && context->maxRow < lastRow;
+	if ( isInside || columnCount <= 0 || rowCount <= 0 )
+	{
+		return;
+	}
+
+	context->triangleCapacity = b3MinInt( 4 * ( columnCount + rowCount ), B3_MAX_MESH_CONTACT_TRIANGLES );
+	context->triangles = b3Bump( arena, context->triangleCapacity * sizeof( b3NeighborTriangle ) );
+
+	b3Vec3 extension = { B3_SPECULATIVE_DISTANCE, B3_SPECULATIVE_DISTANCE, B3_SPECULATIVE_DISTANCE };
+	context->queryBounds = b3ComputeShapeAABB( shapeB, b3Transform_identity );
+	context->queryBounds.lowerBound = b3Sub( context->queryBounds.lowerBound, extension );
+	context->queryBounds.upperBound = b3Add( context->queryBounds.upperBound, extension );
+
+	bounds.lowerBound = (b3Vec3){ scale.x * context->minColumn, heightField->aabb.lowerBound.y, scale.z * context->minRow };
+	bounds.upperBound =
+		(b3Vec3){ scale.x * ( context->maxColumn + 1 ), heightField->aabb.upperBound.y, scale.z * ( context->maxRow + 1 ) };
+	b3DynamicTree_Query( context->world->broadPhase.trees + b3_staticBody, b3AABB_Transform( transform, bounds ),
+						 B3_DEFAULT_MASK_BITS, false, b3NeighborQueryCallback, context );
+}
+
+static bool b3IsFeatureCovered( const b3NeighborContext* context, const b3LocalManifold* manifold )
+{
+	bool isVertex = manifold->feature >= b3_featureVertex1;
+	int corner = (int)manifold->feature - (int)( isVertex ? b3_featureVertex1 : b3_featureEdge1 );
+	int indices[3] = { manifold->i1, manifold->i2, manifold->i3 };
+	int index1 = indices[corner];
+	int index2 = indices[( corner + 1 ) % 3];
+
+	for ( int i = 0; i < 3 * context->triangleCount; ++i )
+	{
+		const b3NeighborTriangle* triangle = context->triangles + i / 3;
+		int j = i % 3;
+		bool isSharedVertex = isVertex && triangle->indices[j] == index1;
+		bool isSharedEdge = isVertex == false && triangle->indices[j] == index2 && triangle->indices[( j + 1 ) % 3] == index1;
+		if ( ( isSharedVertex && triangle->isVertexCovered[j] ) || ( isSharedEdge && triangle->isEdgeCovered[j] ) )
+		{
+			return true;
+		}
+	}
+
+	return false;
+}
+
+static bool b3IsInteriorTriangle( const b3NeighborContext* context, const b3LocalManifold* manifold )
+{
+	const float cos5Deg = 0.9962f;
+	const int edgeFlags[3] = { b3_flatEdge1, b3_flatEdge2, b3_flatEdge3 };
+	int indices[3] = { manifold->i1, manifold->i2, manifold->i3 };
+	int flags = manifold->triangleFlags;
+
+	for ( int i = 0; i < 9 * context->triangleCount; ++i )
+	{
+		const b3NeighborTriangle* triangle = context->triangles + i / 9;
+		int edge1 = i / 3 % 3;
+		int edge2 = i % 3;
+		if ( triangle->indices[edge1] != indices[( edge2 + 1 ) % 3] || triangle->indices[( edge1 + 1 ) % 3] != indices[edge2] ||
+			 b3Dot( triangle->normal, manifold->triangleNormal ) <= cos5Deg )
+		{
+			continue;
+		}
+
+		if ( triangle->isEdgeCovered[edge1] )
+		{
+			return true;
+		}
+
+		flags |= edgeFlags[edge2];
+	}
+
+	return ( flags & b3_allFlatEdges ) == b3_allFlatEdges;
+}
+
+static B3_NO_INLINE int b3FilterBorderManifolds( b3World* world, b3Contact* contact, const b3Shape* shapeA, b3WorldTransform xfA,
+												 const b3Shape* shapeB, b3WorldTransform xfB, b3LocalManifold** manifolds,
+												 int faceCount, int manifoldCount, b3Arena arena )
+{
+	b3NeighborContext context = {
+		.world = world,
+		.shapeA = shapeA,
+		.shapeB = shapeB,
+		.transformA = xfA,
+		.transformB = xfB,
+		.enableSpeculative = contact->flags & b3_enableSpeculativePoints,
+		.closestSeparation = FLT_MAX,
+		.isSupported = faceCount > 0,
+	};
+	b3CollideNeighbors( &context, &arena );
+
+	if ( context.isTouching )
+	{
+		contact->flags &= ~b3_relativeTransformValid;
+	}
+
+	for ( int i = faceCount; i < manifoldCount; ++i )
+	{
+		context.closestSeparation = b3MinFloat( context.closestSeparation, b3GetMinSeparation( manifolds[i] ) );
+	}
+
+	const float tolerance = 0.001f * B3_LINEAR_SLOP;
+	int keptCount = faceCount;
+	for ( int i = faceCount; i < manifoldCount; ++i )
+	{
+		b3LocalManifold* manifold = manifolds[i];
+		bool isCovered = false;
+		if ( shapeB->type == b3_sphereShape )
+		{
+			isCovered = b3IsFeatureCovered( &context, manifold );
+		}
+		else if ( context.isSupported || b3GetMinSeparation( manifold ) > context.closestSeparation + tolerance )
+		{
+			isCovered = b3IsInteriorTriangle( &context, manifold );
+		}
+
+		if ( isCovered == false )
+		{
+			manifolds[keptCount++] = manifold;
+		}
+	}
+
+	return keptCount;
+}
+
 typedef struct b3Cluster
 {
 	b3Vec3 manifoldNormal;
@@ -847,6 +1248,8 @@ bool b3ComputeMeshManifolds( b3World* world, int workerIndex, b3Contact* contact
 	B3_ASSERT( tentativeManifoldCount <= triangleCount );
 	B3_ASSERT( tentativeTriangleCount <= triangleCount );
 
+	int faceManifoldCount = acceptedManifoldCount;
+
 	if ( shapeB->type == b3_sphereShape )
 	{
 		// Sort triangles so the closest triangles are processed first
@@ -965,6 +1368,12 @@ bool b3ComputeMeshManifolds( b3World* world, int workerIndex, b3Contact* contact
 	}
 
 	B3_ASSERT( acceptedManifoldCount <= triangleCount );
+
+	if ( meshContact->reachesBorder && acceptedManifoldCount > faceManifoldCount )
+	{
+		acceptedManifoldCount = b3FilterBorderManifolds( world, contact, shapeA, xfA, shapeB, xfB, acceptedManifolds,
+														 faceManifoldCount, acceptedManifoldCount, arena );
+	}
 
 	if ( acceptedManifoldCount == 0 )
 	{

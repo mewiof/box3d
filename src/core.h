@@ -100,6 +100,12 @@
 	#define B3_COMPILER_MSVC
 #endif
 
+#if defined( _MSC_VER )
+	#define B3_NO_INLINE __declspec( noinline )
+#else
+	#define B3_NO_INLINE __attribute__( ( noinline ) )
+#endif
+
 /// Tracy profiler instrumentation
 /// https://github.com/wolfpld/tracy
 #ifdef BOX3D_PROFILE

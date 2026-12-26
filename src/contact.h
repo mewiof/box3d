@@ -88,6 +88,7 @@ typedef struct b3MeshContact
 {
 	b3Array( b3TriangleCache ) triangleCache;
 	b3AABB queryBounds;
+	bool reachesBorder;
 } b3MeshContact;
 
 typedef struct b3ConvexContact
