@@ -521,6 +521,13 @@ static int b3ReduceCluster( b3LocalManifoldPoint* points, int count1, b3Vec3 nor
 		finalPoints[i] = points[index];
 	}
 
+#if B3_MAX_MANIFOLD_POINTS == 4
+	if ( count1 > 4 )
+	{
+		count2 = b3KeepDeepestCorners( finalPoints, count2, normal, points, count1 );
+	}
+#endif
+
 	memcpy( points, finalPoints, count2 * sizeof( b3LocalManifoldPoint ) );
 	return count2;
 }

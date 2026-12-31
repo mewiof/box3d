@@ -72,6 +72,95 @@ bool b3IsHullSupportPoint( const b3HullData* hull, b3Vec3 direction, b3Vec3 poin
 	return b3Dot( direction, b3Sub( support, point ) ) <= B3_LINEAR_SLOP;
 }
 
+static bool b3IsCorner( const b3LocalManifoldPoint* point )
+{
+	return point->pair.owner1 == point->pair.owner2;
+}
+
+static float b3GetQuadArea( const b3Vec3 quad[4], b3Vec3 normal )
+{
+	float area1 = b3ScalarTripleProduct( normal, b3Sub( quad[1], quad[0] ), b3Sub( quad[3], quad[2] ) );
+	float area2 = b3ScalarTripleProduct( normal, b3Sub( quad[2], quad[0] ), b3Sub( quad[3], quad[1] ) );
+	float area3 = b3ScalarTripleProduct( normal, b3Sub( quad[3], quad[0] ), b3Sub( quad[2], quad[1] ) );
+	return b3MaxFloat( b3AbsFloat( area1 ), b3MaxFloat( b3AbsFloat( area2 ), b3AbsFloat( area3 ) ) );
+}
+
+int b3KeepDeepestCorners( b3LocalManifoldPoint points[4], int count, b3Vec3 normal, const b3LocalManifoldPoint* candidates,
+						  int candidateCount )
+{
+	float linearSlop = B3_LINEAR_SLOP;
+	float minSeparation = FLT_MAX;
+	for ( int i = 0; i < count; ++i )
+	{
+		minSeparation = b3MinFloat( minSeparation, points[i].separation - 0.1f * linearSlop );
+	}
+
+	const b3LocalManifoldPoint* deepest = NULL;
+	for ( int i = 0; i < candidateCount; ++i )
+	{
+		if ( candidates[i].separation < minSeparation && b3IsCorner( candidates + i ) )
+		{
+			deepest = candidates + i;
+			minSeparation = deepest->separation;
+		}
+	}
+
+	if ( count < 4 )
+	{
+		if ( deepest != NULL )
+		{
+			points[count] = *deepest;
+			count += 1;
+		}
+
+		return count;
+	}
+
+	if ( deepest != NULL )
+	{
+		float bestArea = -1.0f;
+		int bestIndex = 0;
+		for ( int i = 0; i < 4; ++i )
+		{
+			b3Vec3 quad[4] = { points[0].point, points[1].point, points[2].point, points[3].point };
+			quad[i] = deepest->point;
+			float area = b3GetQuadArea( quad, normal );
+			if ( area > bestArea )
+			{
+				bestArea = area;
+				bestIndex = i;
+			}
+		}
+
+		points[bestIndex] = *deepest;
+	}
+
+	int highestIndex = 0;
+	for ( int i = 1; i < 4; ++i )
+	{
+		highestIndex = points[i].separation > points[highestIndex].separation ? i : highestIndex;
+	}
+
+	b3LocalManifoldPoint highest = points[highestIndex];
+	if ( highest.separation > 5.0f * B3_SPECULATIVE_DISTANCE )
+	{
+		for ( int i = 0; i < candidateCount; ++i )
+		{
+			bool isLower = candidates[i].separation < highest.separation && b3IsCorner( candidates + i );
+			for ( int j = 0; j < 4 && isLower; ++j )
+			{
+				isLower = b3DistanceSquared( candidates[i].point, points[j].point ) > linearSlop * linearSlop;
+			}
+
+			highest = isLower ? candidates[i] : highest;
+		}
+
+		points[highestIndex] = highest;
+	}
+
+	return count;
+}
+
 b3FeaturePair b3MakeFeaturePair( b3FeatureOwner owner1, int index1, b3FeatureOwner owner2, int index2 )
 {
 	B3_ASSERT( 0 <= index1 && index1 <= UINT8_MAX );

@@ -789,7 +789,7 @@ _Static_assert( B3_MAX_MANIFOLD_POINTS >= 4, "must be 4 or more" );
 
 // Reduce the manifold points to a maximum of 4 points.
 // Note: this modifies the input point array to improve performance
-static void b3ReduceManifoldPoints( b3LocalManifold* manifold, int capacity, b3LocalManifoldPoint* points, int count )
+static void b3SpreadManifoldPoints( b3LocalManifold* manifold, int capacity, b3LocalManifoldPoint* points, int count )
 {
 	if ( capacity < 4 )
 	{
@@ -948,6 +948,19 @@ static void b3ReduceManifoldPoints( b3LocalManifold* manifold, int capacity, b3L
 	{
 		manifold->points[manifold->pointCount] = points[bestIndex];
 		manifold->pointCount += 1;
+		points[bestIndex] = points[count - 1];
+	}
+}
+
+static void b3ReduceManifoldPoints( b3LocalManifold* manifold, int capacity, b3LocalManifoldPoint* points, int count )
+{
+	b3SpreadManifoldPoints( manifold, capacity, points, count );
+
+	if ( capacity >= 4 && count > 4 && manifold->pointCount > 0 )
+	{
+		int candidateCount = count - manifold->pointCount;
+		manifold->pointCount =
+			b3KeepDeepestCorners( manifold->points, manifold->pointCount, manifold->normal, points, candidateCount );
 	}
 }
 
