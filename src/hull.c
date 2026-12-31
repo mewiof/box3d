@@ -1082,6 +1082,11 @@ static void b3HullBuilder_ConnectFaces( b3HullBuilder* b, b3QHHalfEdge* edge )
 	b3HullBuilder_DestroyEdges( b, edgePrev->next, edgeNext );
 	b3HullBuilder_DestroyEdges( b, twinPrev->next, twinNext );
 
+	if ( twinPrev == twinNext && edgePrev->twin->face == twinNext->twin->face )
+	{
+		twinPrev = edgePrev;
+	}
+
 	b3HullBuilder_ConnectEdges( b, edgePrev, twinNext );
 	b3HullBuilder_ConnectEdges( b, twinPrev, edgeNext );
 
@@ -1297,6 +1302,287 @@ static void b3HullBuilder_AddVertexToHull( b3HullBuilder* b, b3QHVertex* vertex 
 	b3HullBuilder_ResolveFaces( b );
 }
 
+static float b3HullBuilder_FindLayer( const b3HullBuilder* b, b3Vec3 normal, float thickness )
+{
+	float lower = FLT_MAX;
+	float upper = -FLT_MAX;
+	for ( const b3QHListNode* node = b->vertexList.link.next; node != &b->vertexList.link; node = node->next )
+	{
+		float height = b3Dot( normal, ( (const b3QHVertex*)node )->position );
+		lower = b3MinFloat( lower, height );
+		upper = b3MaxFloat( upper, height );
+	}
+
+	return upper - b3MinFloat( thickness, 0.1f * ( upper - lower ) );
+}
+
+static bool b3IsFaceInLayer( const b3QHFace* face, b3Vec3 normal, float layer )
+{
+	if ( b3Dot( face->plane.normal, normal ) <= 0.0f )
+	{
+		return false;
+	}
+
+	const b3QHHalfEdge* edge = face->edge;
+	do
+	{
+		if ( b3Dot( normal, edge->origin->position ) < layer )
+		{
+			return false;
+		}
+
+		edge = edge->next;
+	}
+	while ( edge != face->edge );
+
+	return true;
+}
+
+static int b3HullBuilder_FindFlatSide( b3HullBuilder* b, b3QHFace* seed, float thickness, b3Vec3* normal )
+{
+	b3QHFace** faces = b->cone;
+	int count = 0;
+	*normal = seed->plane.normal;
+
+	for ( int iteration = 0; iteration < 8; ++iteration )
+	{
+		int previousCount = count;
+		for ( int i = 0; i < count; ++i )
+		{
+			faces[i]->flipped = false;
+		}
+
+		float layer = b3HullBuilder_FindLayer( b, *normal, thickness );
+		if ( b3IsFaceInLayer( seed, *normal, layer ) == false )
+		{
+			return 0;
+		}
+
+		seed->flipped = true;
+		faces[0] = seed;
+		count = 1;
+		b3Vec3 areaNormal = b3Vec3_zero;
+
+		for ( int i = 0; i < count; ++i )
+		{
+			areaNormal = b3MulAdd( areaNormal, faces[i]->area, faces[i]->plane.normal );
+
+			const b3QHHalfEdge* edge = faces[i]->edge;
+			do
+			{
+				b3QHFace* face = edge->twin->face;
+				if ( face->flipped == false && b3IsFaceInLayer( face, *normal, layer ) )
+				{
+					B3_ASSERT( count < b->coneCapacity );
+					face->flipped = true;
+					faces[count] = face;
+					count += 1;
+				}
+
+				edge = edge->next;
+			}
+			while ( edge != faces[i]->edge );
+		}
+
+		if ( count == previousCount )
+		{
+			break;
+		}
+
+		*normal = b3Normalize( areaNormal );
+	}
+
+	return count;
+}
+
+static const b3QHHalfEdge* b3FindNextBorderEdge( const b3QHHalfEdge* edge )
+{
+	const b3QHHalfEdge* next = edge->next;
+	while ( next->twin->face->flipped )
+	{
+		next = next->twin->next;
+	}
+
+	return next;
+}
+
+static bool b3HullBuilder_HasClearBorder( const b3HullBuilder* b, int count, b3Vec3 normal, float thickness )
+{
+	float lower = FLT_MAX;
+	float upper = -FLT_MAX;
+	float slope = 1.0f;
+	const b3QHHalfEdge* start = NULL;
+
+	for ( int i = 0; i < count; ++i )
+	{
+		const b3QHHalfEdge* edge = b->cone[i]->edge;
+		do
+		{
+			float height = b3Dot( normal, edge->origin->position );
+			lower = b3MinFloat( lower, height );
+			upper = b3MaxFloat( upper, height );
+
+			const b3QHFace* neighbor = edge->twin->face;
+			if ( neighbor->flipped == false )
+			{
+				start = edge;
+				if ( b3Dot( neighbor->plane.normal, normal ) > 0.0f )
+				{
+					slope = b3MinFloat( slope, b3Length( b3Cross( neighbor->plane.normal, normal ) ) );
+				}
+			}
+
+			edge = edge->next;
+		}
+		while ( edge != b->cone[i]->edge );
+	}
+
+	if ( start == NULL || upper - lower > 5.0f * thickness * slope )
+	{
+		return false;
+	}
+
+	const b3QHHalfEdge* edge = start;
+	do
+	{
+		b3Vec3 tangent = b3Sub( edge->twin->origin->position, edge->origin->position );
+		b3Vec3 side = b3Normalize( b3Cross( tangent, normal ) );
+		float inside = 0.0f;
+		float outside = 0.0f;
+		for ( const b3QHHalfEdge* other = b3FindNextBorderEdge( edge ); other != edge; other = b3FindNextBorderEdge( other ) )
+		{
+			float distance = b3Dot( side, b3Sub( other->origin->position, edge->origin->position ) );
+			inside = b3MaxFloat( inside, -distance );
+			outside = b3MaxFloat( outside, distance );
+		}
+
+		if ( outside > 0.02f * inside )
+		{
+			return false;
+		}
+
+		edge = b3FindNextBorderEdge( edge );
+	}
+	while ( edge != start );
+
+	return true;
+}
+
+static bool b3IsVertexOnFace( const b3QHFace* face, const b3QHVertex* vertex )
+{
+	const b3QHHalfEdge* edge = face->edge;
+	do
+	{
+		if ( edge->origin == vertex )
+		{
+			return true;
+		}
+
+		edge = edge->next;
+	}
+	while ( edge != face->edge );
+
+	return false;
+}
+
+static bool b3HullBuilder_MergeFlat( b3HullBuilder* b, b3QHFace* face )
+{
+	b3QHHalfEdge* edge = face->edge;
+
+	do
+	{
+		b3QHFace* neighbor = edge->twin->face;
+		if ( neighbor->flipped )
+		{
+			int sharedVertexCount = 0;
+			int sharedEdgeCount = 0;
+			const b3QHHalfEdge* other = neighbor->edge;
+			do
+			{
+				sharedVertexCount += b3IsVertexOnFace( face, other->origin ) ? 1 : 0;
+				sharedEdgeCount += other->twin->face == face ? 1 : 0;
+				other = other->next;
+			}
+			while ( other != neighbor->edge );
+
+			if ( sharedVertexCount == sharedEdgeCount + 1 )
+			{
+				b3HullBuilder_ConnectFaces( b, edge );
+				return true;
+			}
+		}
+
+		edge = edge->next;
+	}
+	while ( edge != face->edge );
+
+	return false;
+}
+
+static bool b3HasFlatNeighbor( const b3QHFace* face, float thickness )
+{
+	const b3QHHalfEdge* edge = face->edge;
+	do
+	{
+		if ( b3IsFaceInLayer( edge->twin->face, face->plane.normal, face->plane.offset - thickness ) )
+		{
+			return true;
+		}
+
+		edge = edge->next;
+	}
+	while ( edge != face->edge );
+
+	return false;
+}
+
+static void b3HullBuilder_MergeFlatSides( b3HullBuilder* b, float thickness )
+{
+	b3QHFace* seeds[2 * B3_HULL_MAX_COUNT];
+	int seedCount = 0;
+
+	for ( b3QHListNode* node = b->faceList.link.next; node != &b->faceList.link; node = node->next )
+	{
+		b3QHFace* face = (b3QHFace*)node;
+		if ( b3HasFlatNeighbor( face, thickness ) )
+		{
+			B3_ASSERT( seedCount < 2 * B3_HULL_MAX_COUNT );
+			int index = seedCount;
+			for ( ; index > 0 && seeds[index - 1]->area < face->area; --index )
+			{
+				seeds[index] = seeds[index - 1];
+			}
+
+			seeds[index] = face;
+			seedCount += 1;
+		}
+	}
+
+	for ( int i = 0; i < seedCount; ++i )
+	{
+		b3QHFace* seed = seeds[i];
+		if ( seed->mark == B3_MARK_DELETE )
+		{
+			continue;
+		}
+
+		b3Vec3 normal;
+		int count = b3HullBuilder_FindFlatSide( b, seed, thickness, &normal );
+		if ( count > 1 && b3HullBuilder_HasClearBorder( b, count, normal, thickness ) )
+		{
+			seed->flipped = false;
+			while ( b3HullBuilder_MergeFlat( b, seed ) )
+			{
+			}
+		}
+
+		for ( int j = 0; j < count; ++j )
+		{
+			b->cone[j]->flipped = false;
+		}
+	}
+}
+
 static void b3HullBuilder_CleanHull( b3HullBuilder* b, b3Vec3 origin )
 {
 	int faceCount = 0;
@@ -1486,6 +1772,11 @@ static bool b3HullBuilder_Construct( b3HullBuilder* b, const b3Vec3* points, int
 		vertex = b3HullBuilder_NextConflictVertex( b );
 		budget -= 1;
 	}
+
+	b3AABB bounds = b3BuildBounds( pointCount, shiftedPoints );
+	b3Vec3 extent = b3Sub( bounds.upperBound, bounds.lowerBound );
+	float size = b3MaxFloat( extent.x, b3MaxFloat( extent.y, extent.z ) );
+	b3HullBuilder_MergeFlatSides( b, b3MinFloat( 0.005f * size, 0.2f * B3_LINEAR_SLOP ) );
 
 	b3HullBuilder_CleanHull( b, origin );
 
