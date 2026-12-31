@@ -1421,6 +1421,13 @@ void b3CollideHullsAtWidth( b3LocalManifold* manifold, int capacity, const b3Hul
 					b3Vec3 axis = b3Lerp( uB, vB, t );
 					B3_VALIDATE( b3LengthSquared( axis ) > 1000.0f * FLT_MIN );
 					axis = b3Normalize( axis );
+					b3Vec3 axisB = b3InvRotateVector( transformBtoA.q, axis );
+					if ( b3IsHullSupportPoint( hullA, b3Neg( axis ), qA ) == false ||
+						 b3IsHullSupportPoint( hullB, axisB, pointsB[twin2->origin] ) == false )
+					{
+						break;
+					}
+
 					float separation = b3Dot( axis, b3Sub( qA, qB ) );
 
 					if ( separation > speculativeDistance )

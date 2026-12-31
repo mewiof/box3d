@@ -66,6 +66,12 @@ int b3FindIncidentFace( const b3HullData* hull, b3Vec3 refNormal, int vertexInde
 	return b3Dot( minPlane1.normal, refNormal ) < b3Dot( minPlane2.normal, refNormal ) ? minFaceIndex1 : minFaceIndex2;
 }
 
+bool b3IsHullSupportPoint( const b3HullData* hull, b3Vec3 direction, b3Vec3 point )
+{
+	b3Vec3 support = b3GetHullPoints( hull )[b3FindHullSupportVertex( hull, direction )];
+	return b3Dot( direction, b3Sub( support, point ) ) <= B3_LINEAR_SLOP;
+}
+
 b3FeaturePair b3MakeFeaturePair( b3FeatureOwner owner1, int index1, b3FeatureOwner owner2, int index2 )
 {
 	B3_ASSERT( 0 <= index1 && index1 <= UINT8_MAX );

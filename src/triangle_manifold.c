@@ -670,10 +670,15 @@ static b3SeparatingAxis b3QueryTriangleAndHullEdges( const b3TriangleData* trian
 			b3Vec3 axis = b3Lerp( hullNormal1, hullNormal2, t );
 			B3_VALIDATE( b3LengthSquared( axis ) > 1000.0f * FLT_MIN );
 			axis = b3Normalize( axis );
+			if ( b3Dot( axis, triangleEdges[( j + 2 ) % 3] ) > B3_LINEAR_SLOP )
+			{
+				continue;
+			}
+
 			float separation = b3Dot( axis, b3Sub( trianglePoints[j], hullPoint ) );
 
 			// if ( separation > result.separation && ( edgeFlags[j] & triangleFlags ) == 0 )
-			if ( separation > result.separation )
+			if ( separation > result.separation && b3IsHullSupportPoint( hull, axis, hullPoint ) )
 			{
 				// Note: We don't exit early if we find a separating axis here since we want to
 				// find the best one for caching.
@@ -1176,6 +1181,13 @@ void b3CollideTriangleAndHull( b3LocalManifold* manifold, int capacity, b3Vec3 v
 					b3Vec3 axis = b3Lerp( hullNormal1, hullNormal2, t );
 					B3_VALIDATE( b3LengthSquared( axis ) > 1000.0f * FLT_MIN );
 					axis = b3Normalize( axis );
+					if ( b3Dot( axis, triangleEdges[( indexA + 2 ) % 3] ) > linearSlop ||
+						 b3IsHullSupportPoint( hullB, axis, hullPoint ) == false )
+					{
+						*cache = (b3SATCache){ 0 };
+						break;
+					}
+
 					float separation = b3Dot( axis, b3Sub( triPoint, hullPoint ) );
 					if ( separation > speculativeDistance )
 					{

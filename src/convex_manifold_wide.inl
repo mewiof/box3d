@@ -243,6 +243,16 @@ static inline int b3FilterEdgeCandidates( const b3HullData* hull, const float* p
 	return keptCount;
 }
 
+static inline bool b3IsSupportPoint( b3Vec3 direction, b3Vec3 point, const float* vx, const float* vy, const float* vz, int n,
+									 b3Vec3 center, b3Vec3 extents )
+{
+	float bias = b3Dot( direction, center ) + 1.0625f * b3Dot( b3Abs( direction ), extents );
+	float support;
+	int vertexIndex;
+	b3GetSupportWide( direction, vx, vy, vz, n, bias, &support, &vertexIndex );
+	return support <= b3Dot( direction, point ) + B3_LINEAR_SLOP;
+}
+
 // Temporary abbreviations for convenience.
 #define NE ( B3_MAX_HULL_EDGES + B3_SIMD_WIDTH )
 #define NF ( B3_MAX_HULL_FACES + B3_SIMD_WIDTH )
@@ -634,6 +644,7 @@ b3AxisQuery B3_WIDE( b3ComputeSeparatingAxis )( const b3HullData* hullA, const b
 		b3Vec3 D = { bFNx[f1], bFNy[f1], bFNz[f1] };
 		b3Vec3 bv0 = { bWx[v0], bWy[v0], bWz[v0] };
 		b3Vec3 bv1 = { bWx[v1], bWy[v1], bWz[v1] };
+		b3Vec3 originB = { vxB[v0], vyB[v0], vzB[v0] };
 		b3Vec3 DC = b3Sub( bv1, bv0 );
 
 		for ( int i = 0; i < na; ++i )
@@ -680,7 +691,8 @@ b3AxisQuery B3_WIDE( b3ComputeSeparatingAxis )( const b3HullData* hullA, const b
 			b3Vec3 av0 = { aV0x[i], aV0y[i], aV0z[i] };
 			float separation = -b3Dot( b3Add( av0, bv0 ), n );
 
-			if ( separation > res.edge.separation )
+			if ( separation > res.edge.separation && b3IsSupportPoint( n, av0, vxA, vyA, vzA, wideVertexCountA, cA, hA ) &&
+				 b3IsSupportPoint( b3Neg( b3MulMV( invR, n ) ), originB, vxB, vyB, vzB, wideVertexCountB, cB, hB ) )
 			{
 				res.edge.normal = n;
 				res.edge.separation = separation;
@@ -717,6 +729,7 @@ b3AxisQuery B3_WIDE( b3ComputeSeparatingAxis )( const b3HullData* hullA, const b
 		b3Vec3 nD = { bFNx[f1], bFNy[f1], bFNz[f1] };
 		b3Vec3 pB = { bWx[v0], bWy[v0], bWz[v0] };
 		b3Vec3 qB = { bWx[v1], bWy[v1], bWz[v1] };
+		b3Vec3 originB = { vxB[v0], vyB[v0], vzB[v0] };
 
 		const b3Vec3W C = b3SplatVW( nC );
 		const b3Vec3W D = b3SplatVW( nD );
@@ -797,9 +810,12 @@ b3AxisQuery B3_WIDE( b3ComputeSeparatingAxis )( const b3HullData* hullA, const b
 			{
 				int ei = i + lane;
 				float s = sA[lane];
-				if ( s > res.edge.separation )
+				b3Vec3 normal = { nxA[lane], nyA[lane], nzA[lane] };
+				b3Vec3 originA = { aV0x[ei], aV0y[ei], aV0z[ei] };
+				if ( s > res.edge.separation && b3IsSupportPoint( normal, originA, vxA, vyA, vzA, wideVertexCountA, cA, hA ) &&
+					 b3IsSupportPoint( b3Neg( b3MulMV( invR, normal ) ), originB, vxB, vyB, vzB, wideVertexCountB, cB, hB ) )
 				{
-					res.edge.normal = (b3Vec3){ nxA[lane], nyA[lane], nzA[lane] };
+					res.edge.normal = normal;
 					res.edge.separation = s;
 
 					// Half edge index

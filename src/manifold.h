@@ -39,6 +39,7 @@ typedef enum b3FeatureOwner
 } b3FeatureOwner;
 
 int b3FindIncidentFace( const b3HullData* hull, b3Vec3 refNormal, int vertexIndex );
+bool b3IsHullSupportPoint( const b3HullData* hull, b3Vec3 direction, b3Vec3 point );
 b3FeaturePair b3MakeFeaturePair( b3FeatureOwner owner1, int index1, b3FeatureOwner owner2, int index2 );
 
 b3FeaturePair b3FlipPair( b3FeaturePair pair );
