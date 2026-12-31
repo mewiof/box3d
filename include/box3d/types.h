@@ -2857,6 +2857,8 @@ typedef struct b3LocalManifold
 
 	/// b3MeshEdgeFlags.
 	int triangleFlags;
+
+	bool isShallow;
 } b3LocalManifold;
 
 /**@}*/ // collision

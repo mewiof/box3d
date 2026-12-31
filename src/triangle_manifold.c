@@ -694,22 +694,13 @@ static b3SeparatingAxis b3QueryTriangleAndHullEdges( const b3TriangleData* trian
 	return result;
 }
 
-static float b3CollideHullFace( b3LocalManifold* manifold, int pointCapacity, const b3TriangleData* triangle,
-								const b3HullData* hull, b3SeparatingAxis query, b3SATCache* cache, bool enableSpeculative )
+static float b3ClipTriangleToHullFace( b3LocalManifold* manifold, int pointCapacity, const b3TriangleData* triangle,
+									   const b3HullData* hull, int faceIndex, bool enableSpeculative )
 {
-	B3_VALIDATE( query.type == b3_faceAxisB );
-	B3_VALIDATE( 0 <= query.indexA && query.indexA < 3 );
-	B3_VALIDATE( 0 <= query.indexB && query.indexB < hull->faceCount );
-
-	manifold->pointCount = 0;
-
 	const b3HullFace* hullFaces = b3GetHullFaces( hull );
 	const b3HullHalfEdge* hullEdges = b3GetHullEdges( hull );
-	const b3Plane* hullPlanes = b3GetHullPlanes( hull );
 	const b3Vec3* hullPoints = b3GetHullPoints( hull );
-
-	// Reference hull face
-	b3Plane refPlane = hullPlanes[query.indexB];
+	b3Plane refPlane = b3GetHullPlanes( hull )[faceIndex];
 
 	// Build clip polygon from triangle face (the incident face)
 	b3ClipVertex buffer1[B3_MAX_CLIP_POINTS], buffer2[B3_MAX_CLIP_POINTS];
@@ -732,7 +723,7 @@ static float b3CollideHullFace( b3LocalManifold* manifold, int pointCapacity, co
 	b3ClipVertex* input = buffer1;
 	b3ClipVertex* output = buffer2;
 
-	const b3HullFace* face = hullFaces + query.indexB;
+	const b3HullFace* face = hullFaces + faceIndex;
 	int edgeIndex = face->edge;
 
 	do
@@ -752,9 +743,7 @@ static float b3CollideHullFace( b3LocalManifold* manifold, int pointCapacity, co
 
 		if ( pointCount < 3 )
 		{
-			// Using a stale cache
-			*cache = (b3SATCache){ 0 };
-			return query.separation;
+			return FLT_MAX;
 		}
 
 		// Swap buffers, output becomes input for the next clipping plane
@@ -763,9 +752,9 @@ static float b3CollideHullFace( b3LocalManifold* manifold, int pointCapacity, co
 	}
 	while ( edgeIndex != face->edge );
 
-	pointCount = b3MinInt( pointCount, pointCapacity );
+	pointCount = b3MinInt( pointCount, pointCapacity - manifold->pointCount );
 	float minSeparation = FLT_MAX;
-	int finalPointCount = 0;
+	int finalPointCount = manifold->pointCount;
 
 	for ( int i = 0; i < pointCount; ++i )
 	{
@@ -788,6 +777,37 @@ static float b3CollideHullFace( b3LocalManifold* manifold, int pointCapacity, co
 		finalPointCount += 1;
 	}
 
+	manifold->pointCount = finalPointCount;
+	return minSeparation;
+}
+
+static float b3CollideHullFace( b3LocalManifold* manifold, int pointCapacity, const b3TriangleData* triangle,
+								const b3HullData* hull, b3SeparatingAxis query, b3SATCache* cache, bool enableSpeculative )
+{
+	B3_VALIDATE( query.type == b3_faceAxisB );
+	B3_VALIDATE( 0 <= query.indexA && query.indexA < 3 );
+	B3_VALIDATE( 0 <= query.indexB && query.indexB < hull->faceCount );
+
+	manifold->pointCount = 0;
+
+	int faceIndices[B3_MAX_CENTER_FACES + 1] = { query.indexB };
+	bool isShallow = b3HasShallowEdge( hull, query.indexB );
+	int faceCount =
+		isShallow ? b3FindSupportFaces( faceIndices, hull, query.indexB, hull->center, b3Neg( triangle->plane.normal ) ) : 1;
+
+	float minSeparation = FLT_MAX;
+	for ( int i = 0; i < faceCount; ++i )
+	{
+		float separation = b3ClipTriangleToHullFace( manifold, pointCapacity, triangle, hull, faceIndices[i], enableSpeculative );
+		minSeparation = b3MinFloat( minSeparation, separation );
+	}
+
+	if ( minSeparation == FLT_MAX )
+	{
+		*cache = (b3SATCache){ 0 };
+		return query.separation;
+	}
+
 	float speculativeDistance = enableSpeculative ? B3_SPECULATIVE_DISTANCE : 0.0f;
 	if ( minSeparation > speculativeDistance )
 	{
@@ -797,39 +817,30 @@ static float b3CollideHullFace( b3LocalManifold* manifold, int pointCapacity, co
 		return minSeparation;
 	}
 
-	manifold->pointCount = finalPointCount;
-	manifold->normal = b3Neg( refPlane.normal );
+	manifold->normal = b3Neg( b3GetHullPlanes( hull )[faceIndices[0]].normal );
 	manifold->feature = b3_featureHullFace;
+	manifold->isShallow = isShallow;
 
 	// Save cache
 	cache->separation = minSeparation;
 	cache->type = b3_faceAxisB;
 	cache->indexA = (uint8_t)query.indexA;
-	cache->indexB = (uint8_t)query.indexB;
+	cache->indexB = (uint8_t)faceIndices[0];
 	return minSeparation;
 }
 
-static float b3CollideTriangleFace( b3LocalManifold* manifold, int pointCapacity, const b3TriangleData* triangle,
-									const b3HullData* hull, b3SeparatingAxis query, b3SATCache* cache, bool enableSpeculative )
+static float b3ClipHullFaceToTriangle( b3LocalManifold* manifold, int pointCapacity, const b3TriangleData* triangle,
+									   const b3HullData* hull, int faceIndex, bool enableSpeculative )
 {
-	B3_VALIDATE( query.type == b3_faceAxisA );
-	B3_VALIDATE( query.indexA == 0 );
-	B3_VALIDATE( 0 <= query.indexB && query.indexB < hull->vertexCount );
-	B3_VALIDATE( manifold->pointCount == 0 );
-
 	const b3HullFace* hullFaces = b3GetHullFaces( hull );
 	const b3HullHalfEdge* hullEdges = b3GetHullEdges( hull );
 	const b3Vec3* hullPoints = b3GetHullPoints( hull );
-
-	// Find incident face
 	b3Plane refPlane = triangle->plane;
-
-	int incFace = b3FindIncidentFace( hull, refPlane.normal, query.indexB );
 
 	// Build clip polygon from incident face
 	b3ClipVertex buffer1[2 * B3_MAX_CLIP_POINTS], buffer2[2 * B3_MAX_CLIP_POINTS];
 	int pointCount = 0;
-	const b3HullFace* face = hullFaces + incFace;
+	const b3HullFace* face = hullFaces + faceIndex;
 	int hullEdgeIndex = face->edge;
 
 	do
@@ -871,18 +882,11 @@ static float b3CollideTriangleFace( b3LocalManifold* manifold, int pointCapacity
 		B3_SWAP( output, input );
 	}
 
-	if ( pointCount == 0 )
-	{
-		// Triangle face clipped away. Invalidate cache.
-		*cache = (b3SATCache){ 0 };
-		return FLT_MAX;
-	}
-
-	pointCount = b3MinInt( pointCount, pointCapacity );
+	pointCount = b3MinInt( pointCount, pointCapacity - manifold->pointCount );
 
 	float minSeparation = FLT_MAX;
 
-	int finalPointCount = 0;
+	int finalPointCount = manifold->pointCount;
 	for ( int i = 0; i < pointCount; ++i )
 	{
 		b3ClipVertex* clipPoint = input + i;
@@ -905,17 +909,43 @@ static float b3CollideTriangleFace( b3LocalManifold* manifold, int pointCapacity
 		finalPointCount += 1;
 	}
 
+	manifold->pointCount = finalPointCount;
+	return minSeparation;
+}
+
+static float b3CollideTriangleFace( b3LocalManifold* manifold, int pointCapacity, const b3TriangleData* triangle,
+									const b3HullData* hull, b3SeparatingAxis query, b3SATCache* cache, bool enableSpeculative )
+{
+	B3_VALIDATE( query.type == b3_faceAxisA );
+	B3_VALIDATE( query.indexA == 0 );
+	B3_VALIDATE( 0 <= query.indexB && query.indexB < hull->vertexCount );
+	B3_VALIDATE( manifold->pointCount == 0 );
+
+	b3Plane refPlane = triangle->plane;
+	int touchingFace = b3FindIncidentFace( hull, refPlane.normal, query.indexB );
+	int faceIndices[B3_MAX_CENTER_FACES + 1] = { touchingFace };
+	bool isShallow = b3HasShallowEdge( hull, touchingFace );
+	int faceCount = isShallow ? b3FindSupportFaces( faceIndices, hull, touchingFace, hull->center, b3Neg( refPlane.normal ) ) : 1;
+
+	float minSeparation = FLT_MAX;
+	for ( int i = 0; i < faceCount; ++i )
+	{
+		float separation = b3ClipHullFaceToTriangle( manifold, pointCapacity, triangle, hull, faceIndices[i], enableSpeculative );
+		minSeparation = b3MinFloat( minSeparation, separation );
+	}
+
 	float speculativeDistance = enableSpeculative ? B3_SPECULATIVE_DISTANCE : 0.0f;
 	if ( minSeparation >= speculativeDistance )
 	{
 		// This can happens if the objects move a part while re-using a cached axis
+		manifold->pointCount = 0;
 		*cache = (b3SATCache){ 0 };
 		return minSeparation;
 	}
 
-	manifold->pointCount = finalPointCount;
 	manifold->normal = refPlane.normal;
 	manifold->feature = b3_featureTriangleFace;
+	manifold->isShallow = isShallow;
 
 	// Save cache
 	cache->separation = minSeparation;
@@ -987,6 +1017,7 @@ void b3CollideTriangleAndHull( b3LocalManifold* manifold, int capacity, b3Vec3 v
 {
 	manifold->pointCount = 0;
 	manifold->feature = b3_featureNone;
+	manifold->isShallow = false;
 
 	if ( capacity < 4 )
 	{

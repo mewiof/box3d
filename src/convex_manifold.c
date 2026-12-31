@@ -542,6 +542,20 @@ void b3CollideCapsules( b3LocalManifold* manifold, int capacity, const b3Capsule
 	pt->pair = b3FeaturePair_single;
 }
 
+static int b3FindCapsuleFace( b3LocalManifold* manifold, const b3HullData* hullA, const b3Capsule* capsuleB,
+							  b3Transform transformBtoA, int faceIndex )
+{
+	manifold->isShallow = b3HasShallowEdge( hullA, faceIndex );
+	if ( manifold->isShallow == false )
+	{
+		return faceIndex;
+	}
+
+	b3Vec3 center = b3TransformPoint( transformBtoA, b3Lerp( capsuleB->center1, capsuleB->center2, 0.5f ) );
+	int centerFace = b3FindShallowFace( hullA, faceIndex, center, b3GetHullPlanes( hullA )[faceIndex].normal );
+	return centerFace == B3_NULL_INDEX ? faceIndex : centerFace;
+}
+
 static bool b3BuildHullFaceAndCapsuleContact( b3LocalManifold* manifold, const b3HullData* hullA, const b3Capsule* capsuleB,
 											  b3Transform transformBtoA, b3SeparatingAxis query )
 {
@@ -549,7 +563,7 @@ static bool b3BuildHullFaceAndCapsuleContact( b3LocalManifold* manifold, const b
 	const b3Plane* planes = b3GetHullPlanes( hullA );
 
 	// Clip the capsule edge against the side planes of the reference face
-	int refFace = query.indexA;
+	int refFace = b3FindCapsuleFace( manifold, hullA, capsuleB, transformBtoA, query.indexA );
 	b3Plane refPlane = planes[refFace];
 
 	b3ClipVertex segmentB[2];
@@ -648,6 +662,7 @@ void b3CollideHullAndCapsule( b3LocalManifold* manifold, int capacity, const b3H
 							  b3Transform transformBtoA, b3SimplexCache* cache )
 {
 	manifold->pointCount = 0;
+	manifold->isShallow = false;
 
 	if ( capacity < 2 )
 	{
@@ -678,6 +693,7 @@ void b3CollideHullAndCapsule( b3LocalManifold* manifold, int capacity, const b3H
 		// Shallow penetration
 		b3Vec3 delta = distanceOutput.normal;
 		int refFace = b3FindHullSupportFace( hullA, delta );
+		refFace = b3FindCapsuleFace( manifold, hullA, capsuleB, transformBtoA, refFace );
 		b3Plane refPlane = planes[refFace];
 
 		// Try to create two contact points if closest
@@ -719,6 +735,18 @@ void b3CollideHullAndCapsule( b3LocalManifold* manifold, int capacity, const b3H
 					pt2->point = point2;
 					pt2->separation = distance2 - capsuleB->radius;
 					pt2->pair = verticesB[1].pair;
+
+					float distance = b3MinFloat( distance1, distance2 );
+					if ( manifold->isShallow && capacity > 2 && distanceOutput.distance < distance - 0.1f * B3_LINEAR_SLOP )
+					{
+						b3Vec3 pointA = b3MulSub( distanceOutput.pointA, capsuleB->radius, delta );
+
+						b3LocalManifoldPoint* pt3 = manifold->points + 2;
+						pt3->point = b3Lerp( pointA, distanceOutput.pointB, 0.5f );
+						pt3->separation = distanceOutput.distance - capsuleB->radius;
+						pt3->pair = b3FeaturePair_single;
+						manifold->pointCount = 3;
+					}
 
 					return;
 				}
@@ -973,7 +1001,7 @@ static void b3ReduceManifoldPoints( b3LocalManifold* manifold, int capacity, b3L
 		return;
 	}
 
-	B3_ASSERT( count <= B3_MAX_CLIP_POINTS );
+	B3_ASSERT( count <= 2 * B3_MAX_CLIP_POINTS + 1 );
 
 	int target = b3MinInt( capacity, B3_MAX_MANIFOLD_POINTS );
 
@@ -993,7 +1021,7 @@ static void b3ReduceManifoldPoints( b3LocalManifold* manifold, int capacity, b3L
 	b3Vec3 v = b3Cross( normal, u );
 	b3Vec3 origin = points[0].point;
 
-	b3Point2D pts[B3_MAX_CLIP_POINTS];
+	b3Point2D pts[2 * B3_MAX_CLIP_POINTS + 1];
 	for ( int i = 0; i < count; ++i )
 	{
 		b3Vec3 d = b3Sub( points[i].point, origin );
@@ -1002,7 +1030,7 @@ static void b3ReduceManifoldPoints( b3LocalManifold* manifold, int capacity, b3L
 		pts[i].originalIndex = i;
 	}
 
-	b3Point2D hull[2 * B3_MAX_CLIP_POINTS];
+	b3Point2D hull[4 * B3_MAX_CLIP_POINTS + 2];
 	int hullCount = b3Hull2D( pts, count, hull );
 	int finalCount = b3SimplifyHull2D( hull, hullCount, target );
 	B3_ASSERT( 0 < finalCount && finalCount <= target );
@@ -1057,26 +1085,25 @@ static int b3BuildPolygon( b3ClipVertex* out, b3Transform transform, const b3Hul
 	return outCount;
 }
 
-static bool b3BuildFaceAContact( b3LocalManifold* manifold, int capacity, const b3HullData* hullA, const b3HullData* hullB,
-								 b3Transform transformBtoA, b3SeparatingAxis query, b3SATCache* cache )
+static void b3AddVertexPoint( b3LocalManifoldPoint* point, b3Vec3 vertex, float separation, b3Vec3 direction,
+							  b3FeatureOwner owner, int vertexIndex )
 {
-	B3_ASSERT( capacity > 0 );
-	B3_VALIDATE( query.type == b3_faceAxisA );
-	B3_VALIDATE( 0 <= query.indexA && query.indexA < hullA->faceCount );
-	B3_VALIDATE( 0 <= query.indexB && query.indexB < hullB->vertexCount );
+	*point = (b3LocalManifoldPoint){ 0 };
+	point->point = b3MulAdd( vertex, 0.5f * separation, direction );
+	point->separation = separation;
+	point->pair = b3MakeFeaturePair( owner, vertexIndex, owner, vertexIndex );
+}
 
+static int b3ClipHullFaces( b3LocalManifoldPoint* points, int count, int capacity, const b3HullData* hullA,
+							const b3HullData* hullB, b3Transform transformBtoA, int refFace, int incFace, b3Vec3 normal )
+{
 	const b3HullFace* facesA = b3GetHullFaces( hullA );
 	const b3HullHalfEdge* edgesA = b3GetHullEdges( hullA );
 	const b3Plane* planesA = b3GetHullPlanes( hullA );
 	const b3Vec3* pointsA = b3GetHullPoints( hullA );
 
 	// Reference face
-	int refFace = query.indexA;
 	b3Plane refPlane = planesA[refFace];
-
-	// Find incident face
-	b3Vec3 refNormalInB = b3InvRotateVector( transformBtoA.q, refPlane.normal );
-	int incFace = b3FindIncidentFace( hullB, refNormalInB, query.indexB );
 
 	// Build clip polygon from incident face in frame A
 	b3ClipVertex buffer1[B3_MAX_CLIP_POINTS], buffer2[B3_MAX_CLIP_POINTS];
@@ -1108,29 +1135,23 @@ static bool b3BuildFaceAContact( b3LocalManifold* manifold, int capacity, const 
 
 		if ( pointCount < 3 )
 		{
-			*cache = (b3SATCache){ 0 };
-			return false;
+			return count;
 		}
 
 		edgeIndex = nextEdgeIndex;
 	}
 	while ( edgeIndex != face->edge );
 
-	pointCount = b3MinInt( pointCount, B3_MAX_CLIP_POINTS );
-
-	b3LocalManifoldPoint points[B3_MAX_CLIP_POINTS];
-	float minSeparation = FLT_MAX;
-
-	manifold->normal = refPlane.normal;
+	pointCount = b3MinInt( pointCount, capacity - count );
 
 	for ( int i = 0; i < pointCount; ++i )
 	{
 		b3ClipVertex* clipPoint = input + i;
-		b3LocalManifoldPoint* pt = points + i;
+		b3LocalManifoldPoint* pt = points + count + i;
 		*pt = (b3LocalManifoldPoint){ 0 };
 
 		// Using the half-way point keeps the points in the same position when swapping reference face from A to B.
-		b3Vec3 point = b3MulSub( clipPoint->position, 0.5f * clipPoint->separation, refPlane.normal );
+		b3Vec3 point = b3MulSub( clipPoint->position, 0.5f * clipPoint->separation, normal );
 
 		// Old way of pushing onto the reference face.
 		// b3Vec3 point = clipPoint->position - clipPoint->separation * refPlane.normal;
@@ -1138,8 +1159,90 @@ static bool b3BuildFaceAContact( b3LocalManifold* manifold, int capacity, const 
 		pt->point = point;
 		pt->separation = clipPoint->separation;
 		pt->pair = clipPoint->pair;
+	}
 
-		minSeparation = b3MinFloat( minSeparation, clipPoint->separation );
+	return count + pointCount;
+}
+
+static bool b3BuildFaceContact( b3LocalManifold* manifold, int capacity, const b3HullData* hullA, const b3HullData* hullB,
+								b3Transform transformBtoA, b3SeparatingAxis query, b3SATCache* cache, bool isCentered )
+{
+	B3_ASSERT( capacity > 0 );
+	B3_VALIDATE( query.type == b3_faceAxisA );
+	B3_VALIDATE( 0 <= query.indexA && query.indexA < hullA->faceCount );
+	B3_VALIDATE( 0 <= query.indexB && query.indexB < hullB->vertexCount );
+
+	const b3Plane* planesA = b3GetHullPlanes( hullA );
+	bool isCenterInB = hullB->volume <= hullA->volume;
+
+	int facesA[B3_MAX_CENTER_FACES] = { query.indexA };
+	int faceCountA = 1;
+	int vertexB = query.indexB;
+	bool isShallowA = b3HasShallowEdge( hullA, query.indexA );
+	if ( isShallowA && isCentered )
+	{
+		b3Vec3 center = isCenterInB ? b3TransformPoint( transformBtoA, hullB->center ) : hullA->center;
+		faceCountA = b3FindCenterFaces( facesA, hullA, query.indexA, center, planesA[query.indexA].normal );
+		if ( facesA[0] != query.indexA )
+		{
+			vertexB = b3FindHullSupportVertex( hullB, b3InvRotateVector( transformBtoA.q, b3Neg( planesA[facesA[0]].normal ) ) );
+		}
+	}
+
+	b3Vec3 normal = planesA[facesA[0]].normal;
+	b3Vec3 normalInB = b3InvRotateVector( transformBtoA.q, normal );
+	int facesB[B3_MAX_CENTER_FACES + 1] = { b3FindIncidentFace( hullB, normalInB, vertexB ) };
+	int faceCountB = 1;
+	bool isShallowB = b3HasShallowEdge( hullB, facesB[0] );
+	if ( isShallowB )
+	{
+		b3Vec3 center = isCenterInB ? hullB->center : b3InvTransformPoint( transformBtoA, hullA->center );
+		faceCountB = b3FindSupportFaces( facesB, hullB, facesB[0], center, b3Neg( normalInB ) );
+	}
+
+	b3LocalManifoldPoint points[2 * B3_MAX_CLIP_POINTS + 1];
+	int pointCount = 0;
+	for ( int i = 0; i < faceCountB; ++i )
+	{
+		pointCount = b3ClipHullFaces( points, pointCount, 2 * B3_MAX_CLIP_POINTS, hullA, hullB, transformBtoA, facesA[0],
+									  facesB[i], normal );
+	}
+	for ( int i = 1; i < faceCountA; ++i )
+	{
+		pointCount = b3ClipHullFaces( points, pointCount, 2 * B3_MAX_CLIP_POINTS, hullA, hullB, transformBtoA, facesA[i],
+									  facesB[0], normal );
+	}
+
+	if ( pointCount == 0 )
+	{
+		*cache = (b3SATCache){ 0 };
+		return false;
+	}
+
+	manifold->normal = normal;
+	manifold->isShallow = isShallowA || isShallowB;
+
+	float minSeparation = FLT_MAX;
+	for ( int i = 0; i < pointCount; ++i )
+	{
+		minSeparation = b3MinFloat( minSeparation, points[i].separation );
+	}
+
+	if ( isShallowA || isShallowB )
+	{
+		b3Vec3 vertex = b3TransformPoint( transformBtoA, b3GetHullPoints( hullB )[vertexB] );
+		int vertexFace = b3FindShallowFace( hullA, facesA[0], vertex, normal );
+		if ( vertexFace != B3_NULL_INDEX )
+		{
+			b3Plane plane = planesA[vertexFace];
+			float separation = b3PlaneSeparation( plane, vertex ) / b3Dot( plane.normal, normal );
+			if ( separation < minSeparation )
+			{
+				b3AddVertexPoint( points + pointCount, vertex, separation, b3Neg( normal ), b3_featureShapeB, vertexB );
+				minSeparation = separation;
+				pointCount += 1;
+			}
+		}
 	}
 
 	if ( minSeparation >= B3_SPECULATIVE_DISTANCE )
@@ -1153,10 +1256,24 @@ static bool b3BuildFaceAContact( b3LocalManifold* manifold, int capacity, const 
 	// Save cache
 	cache->separation = minSeparation;
 	cache->type = (uint8_t)b3_faceAxisA;
-	cache->indexA = (uint8_t)query.indexA;
-	cache->indexB = (uint8_t)query.indexB;
+	cache->indexA = (uint8_t)facesA[0];
+	cache->indexB = (uint8_t)vertexB;
 
 	return true;
+}
+
+static bool b3BuildFaceAContact( b3LocalManifold* manifold, int capacity, const b3HullData* hullA, const b3HullData* hullB,
+								 b3Transform transformBtoA, b3SeparatingAxis query, b3SATCache* cache )
+{
+	bool touching = b3BuildFaceContact( manifold, capacity, hullA, hullB, transformBtoA, query, cache, true );
+	bool isDeepest = touching && ( cache->indexA == query.indexA || cache->separation < query.separation + B3_LINEAR_SLOP );
+	if ( isDeepest || b3HasShallowEdge( hullA, query.indexA ) == false )
+	{
+		return touching;
+	}
+
+	manifold->pointCount = 0;
+	return b3BuildFaceContact( manifold, capacity, hullA, hullB, transformBtoA, query, cache, false );
 }
 
 static bool b3BuildFaceBContact( b3LocalManifold* manifold, int capacity, const b3HullData* hullA, const b3HullData* hullB,
@@ -1196,8 +1313,7 @@ static bool b3BuildFaceBContact( b3LocalManifold* manifold, int capacity, const 
 	}
 
 	cache->type = (uint8_t)b3_faceAxisB;
-	cache->indexA = (uint8_t)query.indexA;
-	cache->indexB = (uint8_t)query.indexB;
+	B3_SWAP( cache->indexA, cache->indexB );
 
 	return true;
 }
@@ -1281,10 +1397,37 @@ b3AxisQuery b3ComputeSeparatingAxis( const b3HullData* hullA, const b3HullData* 
 	return b3ComputeSeparatingAxisAtWidth( hullA, hullB, xfB, earlyReturn, b3GetSIMDWidth() );
 }
 
+static void b3AddOverlapPoint( b3LocalManifold* manifold, const b3HullData* hullA, const b3HullData* hullB,
+							   b3Transform transformBtoA, const b3AxisQuery* query )
+{
+	bool isFaceA = query->faceA.separation > query->faceB.separation;
+	b3SeparatingAxis axis = isFaceA ? query->faceA : query->faceB;
+	if ( manifold->pointCount > 0 || b3MaxFloat( axis.separation, query->edge.separation ) >= 0.0f )
+	{
+		return;
+	}
+
+	if ( isFaceA )
+	{
+		b3Vec3 vertex = b3TransformPoint( transformBtoA, b3GetHullPoints( hullB )[axis.indexB] );
+		b3AddVertexPoint( manifold->points, vertex, axis.separation, b3Neg( axis.normal ), b3_featureShapeB, axis.indexB );
+	}
+	else
+	{
+		b3Vec3 vertex = b3GetHullPoints( hullA )[axis.indexA];
+		b3AddVertexPoint( manifold->points, vertex, axis.separation, axis.normal, b3_featureShapeA, axis.indexA );
+	}
+
+	manifold->normal = axis.normal;
+	manifold->pointCount = 1;
+	manifold->isShallow = true;
+}
+
 void b3CollideHullsAtWidth( b3LocalManifold* manifold, int capacity, const b3HullData* hullA, const b3HullData* hullB,
 							b3Transform transformBtoA, b3SATCache* cache, int simdWidth )
 {
 	manifold->pointCount = 0;
+	manifold->isShallow = false;
 
 	if ( capacity < 4 )
 	{
@@ -1333,14 +1476,15 @@ void b3CollideHullsAtWidth( b3LocalManifold* manifold, int capacity, const b3Hul
 			// Attempt face contact using cached feature
 			b3SeparatingAxis faceQuery;
 			faceQuery.normal = plane.normal;
-			faceQuery.separation = 0.0f;
+			faceQuery.separation = separation;
 			faceQuery.indexA = cache->indexA;
 			faceQuery.indexB = vertexIndex;
 			faceQuery.type = b3_faceAxisA;
 
 			b3SATCache localCache = { 0 };
 			bool touching = b3BuildFaceAContact( manifold, capacity, hullA, hullB, transformBtoA, faceQuery, &localCache );
-			if ( touching == true && b3AbsFloat( cache->separation - localCache.separation ) < linearSlop )
+			bool isDeepest = manifold->isShallow == false || localCache.separation < separation + linearSlop;
+			if ( touching == true && isDeepest && b3AbsFloat( cache->separation - localCache.separation ) < linearSlop )
 			{
 				// Cache hit, contact points generated
 				cache->hit = 1;
@@ -1372,14 +1516,15 @@ void b3CollideHullsAtWidth( b3LocalManifold* manifold, int capacity, const b3Hul
 			// Attempt face contact using cached feature
 			b3SeparatingAxis faceQuery;
 			faceQuery.normal = b3Neg( plane.normal );
-			faceQuery.separation = 0.0f;
+			faceQuery.separation = separation;
 			faceQuery.indexA = vertexIndex;
 			faceQuery.indexB = cache->indexB;
 			faceQuery.type = b3_faceAxisB;
 
 			b3SATCache localCache = { 0 };
 			bool touching = b3BuildFaceBContact( manifold, capacity, hullA, hullB, transformBtoA, faceQuery, &localCache );
-			if ( touching == true && b3AbsFloat( cache->separation - localCache.separation ) < linearSlop )
+			bool isDeepest = manifold->isShallow == false || localCache.separation < separation + linearSlop;
+			if ( touching == true && isDeepest && b3AbsFloat( cache->separation - localCache.separation ) < linearSlop )
 			{
 				// Cache hit, contact points generated
 				cache->hit = 1;
@@ -1576,6 +1721,7 @@ void b3CollideHullsAtWidth( b3LocalManifold* manifold, int capacity, const b3Hul
 	if ( edgeQuery.indexA == B3_NULL_INDEX )
 	{
 		// There are no valid edge pairs (all edges parallel)
+		b3AddOverlapPoint( manifold, hullA, hullB, transformBtoA, &axisQuery );
 		return;
 	}
 
@@ -1613,6 +1759,8 @@ void b3CollideHullsAtWidth( b3LocalManifold* manifold, int capacity, const b3Hul
 			*cache = edgeCache;
 		}
 	}
+
+	b3AddOverlapPoint( manifold, hullA, hullB, transformBtoA, &axisQuery );
 }
 
 void b3CollideHulls( b3LocalManifold* manifold, int capacity, const b3HullData* hullA, const b3HullData* hullB,

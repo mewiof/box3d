@@ -1144,6 +1144,7 @@ bool b3ComputeMeshManifolds( b3World* world, int workerIndex, b3Contact* contact
 		manifold->pointCount = 0;
 		manifold->triangleFlags = triangle.flags;
 		manifold->feature = b3_featureNone;
+		manifold->isShallow = false;
 
 		switch ( shapeB->type )
 		{
@@ -1517,6 +1518,13 @@ bool b3ComputeMeshManifolds( b3World* world, int workerIndex, b3Contact* contact
 			cm->pointCount += 1;
 		}
 	}
+
+	bool isShallow = false;
+	for ( int i = 0; i < acceptedManifoldCount; ++i )
+	{
+		isShallow = isShallow || acceptedManifolds[i]->isShallow;
+	}
+	contact->flags = isShallow ? contact->flags | b3_simShallowManifold : contact->flags & ~b3_simShallowManifold;
 
 	// Simplify clusters
 	for ( int i = 0; i < clusterCount; ++i )

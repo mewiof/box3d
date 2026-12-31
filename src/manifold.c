@@ -72,6 +72,194 @@ bool b3IsHullSupportPoint( const b3HullData* hull, b3Vec3 direction, b3Vec3 poin
 	return b3Dot( direction, b3Sub( support, point ) ) <= B3_LINEAR_SLOP;
 }
 
+bool b3HasShallowEdge( const b3HullData* hull, int faceIndex )
+{
+	const b3HullHalfEdge* edges = b3GetHullEdges( hull );
+	const float* cosines = b3GetHullEdgeCosines( hull );
+
+	int startIndex = b3GetHullFaces( hull )[faceIndex].edge;
+	int edgeIndex = startIndex;
+	do
+	{
+		if ( cosines[edgeIndex >> 1] > B3_SHALLOW_EDGE_COSINE )
+		{
+			return true;
+		}
+
+		edgeIndex = edges[edgeIndex].next;
+	}
+	while ( edgeIndex != startIndex );
+
+	return false;
+}
+
+int b3FindShallowFace( const b3HullData* hull, int faceIndex, b3Vec3 point, b3Vec3 direction )
+{
+	const b3HullFace* faces = b3GetHullFaces( hull );
+	const b3HullHalfEdge* edges = b3GetHullEdges( hull );
+	const b3Plane* planes = b3GetHullPlanes( hull );
+	const b3Vec3* points = b3GetHullPoints( hull );
+
+	int currentFace = faceIndex;
+	int previousFace = B3_NULL_INDEX;
+	for ( int i = 0; i < hull->faceCount; ++i )
+	{
+		b3Plane plane = planes[currentFace];
+		float distance = b3PlaneSeparation( plane, point ) / b3Dot( plane.normal, direction );
+		b3Vec3 target = b3MulSub( point, distance, direction );
+
+		int nextFace = B3_NULL_INDEX;
+		int startIndex = faces[currentFace].edge;
+		int edgeIndex = startIndex;
+		do
+		{
+			const b3HullHalfEdge* edge = edges + edgeIndex;
+			const b3HullHalfEdge* twin = edges + edge->twin;
+			b3Vec3 origin = points[edge->origin];
+			if ( b3ScalarTripleProduct( b3Sub( points[twin->origin], origin ), plane.normal, b3Sub( target, origin ) ) > 0.0f )
+			{
+				nextFace = twin->face;
+				break;
+			}
+
+			edgeIndex = edge->next;
+		}
+		while ( edgeIndex != startIndex );
+
+		if ( nextFace == B3_NULL_INDEX || nextFace == previousFace )
+		{
+			return currentFace;
+		}
+
+		if ( b3Dot( planes[nextFace].normal, planes[faceIndex].normal ) <= B3_SHALLOW_EDGE_COSINE )
+		{
+			return B3_NULL_INDEX;
+		}
+
+		previousFace = currentFace;
+		currentFace = nextFace;
+	}
+
+	return B3_NULL_INDEX;
+}
+
+static bool b3IsFaceNearPlane( const b3HullData* hull, int faceIndex, b3Plane plane, float distance )
+{
+	const b3HullHalfEdge* edges = b3GetHullEdges( hull );
+	const b3Vec3* points = b3GetHullPoints( hull );
+	int startIndex = b3GetHullFaces( hull )[faceIndex].edge;
+	int edgeIndex = startIndex;
+	do
+	{
+		if ( b3PlaneSeparation( plane, points[edges[edgeIndex].origin] ) < -distance )
+		{
+			return false;
+		}
+
+		edgeIndex = edges[edgeIndex].next;
+	}
+	while ( edgeIndex != startIndex );
+
+	return true;
+}
+
+int b3FindCenterFaces( int faceIndices[B3_MAX_CENTER_FACES], const b3HullData* hull, int faceIndex, b3Vec3 center,
+					   b3Vec3 direction )
+{
+	int centerFace = b3FindShallowFace( hull, faceIndex, center, direction );
+	if ( centerFace == B3_NULL_INDEX )
+	{
+		faceIndices[0] = faceIndex;
+		return 1;
+	}
+
+	const b3HullHalfEdge* edges = b3GetHullEdges( hull );
+	const float* cosines = b3GetHullEdgeCosines( hull );
+	const b3Vec3* points = b3GetHullPoints( hull );
+	b3Plane plane = b3GetHullPlanes( hull )[centerFace];
+	float distance = b3PlaneSeparation( plane, center ) / b3Dot( plane.normal, direction );
+	b3Vec3 target = b3MulSub( center, distance, direction );
+	float radius = 0.05f * B3_LINEAR_SLOP;
+
+	faceIndices[0] = centerFace;
+	int count = 1;
+	for ( int i = 0; i < count; ++i )
+	{
+		int startIndex = b3GetHullFaces( hull )[faceIndices[i]].edge;
+		int edgeIndex = startIndex;
+		do
+		{
+			const b3HullHalfEdge* edge = edges + edgeIndex;
+			const b3HullHalfEdge* twin = edges + edge->twin;
+			bool isNear = false;
+			if ( cosines[edgeIndex >> 1] > B3_SHALLOW_EDGE_COSINE && count < B3_MAX_CENTER_FACES )
+			{
+				b3Vec3 nearest = b3PointToSegmentDistance( points[edge->origin], points[twin->origin], target );
+				isNear = b3DistanceSquared( target, nearest ) < radius * radius;
+			}
+
+			for ( int j = 0; j < count && isNear; ++j )
+			{
+				isNear = faceIndices[j] != twin->face;
+			}
+
+			if ( isNear && b3IsFaceNearPlane( hull, twin->face, plane, B3_SHALLOW_REUSE_DISTANCE ) )
+			{
+				faceIndices[count] = twin->face;
+				count += 1;
+			}
+
+			edgeIndex = edge->next;
+		}
+		while ( edgeIndex != startIndex );
+	}
+
+	return count;
+}
+
+static bool b3IsStandingOnFace( const b3HullData* hull, int faceIndex, b3Vec3 direction )
+{
+	const b3HullHalfEdge* edges = b3GetHullEdges( hull );
+	const b3Vec3* points = b3GetHullPoints( hull );
+	float support = b3Dot( direction, points[b3FindHullSupportVertex( hull, direction )] );
+	float lower = -FLT_MAX;
+	float upper = FLT_MAX;
+
+	int startIndex = b3GetHullFaces( hull )[faceIndex].edge;
+	int edgeIndex = startIndex;
+	do
+	{
+		float depth = b3Dot( direction, points[edges[edgeIndex].origin] );
+		lower = b3MaxFloat( lower, depth );
+		upper = b3MinFloat( upper, depth );
+		edgeIndex = edges[edgeIndex].next;
+	}
+	while ( edgeIndex != startIndex );
+
+	return lower >= support && upper >= support - B3_SPECULATIVE_DISTANCE;
+}
+
+int b3FindSupportFaces( int faceIndices[B3_MAX_CENTER_FACES + 1], const b3HullData* hull, int touchingFace, b3Vec3 center,
+						b3Vec3 direction )
+{
+	int count = b3FindCenterFaces( faceIndices, hull, touchingFace, center, direction );
+	for ( int i = 0; i < count; ++i )
+	{
+		if ( faceIndices[i] == touchingFace )
+		{
+			return count;
+		}
+	}
+
+	if ( b3IsStandingOnFace( hull, faceIndices[0], direction ) )
+	{
+		return count;
+	}
+
+	faceIndices[count] = touchingFace;
+	return count + 1;
+}
+
 static bool b3IsCorner( const b3LocalManifoldPoint* point )
 {
 	return point->pair.owner1 == point->pair.owner2;

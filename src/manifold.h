@@ -7,6 +7,9 @@
 #include "box3d/math_functions.h"
 
 #define B3_MAX_CLIP_POINTS 64
+#define B3_SHALLOW_EDGE_COSINE 0.985f
+#define B3_MAX_CENTER_FACES 16
+#define B3_SHALLOW_REUSE_DISTANCE ( 0.5f * B3_LINEAR_SLOP )
 
 typedef struct b3SeparatingAxis
 {
@@ -40,6 +43,12 @@ typedef enum b3FeatureOwner
 
 int b3FindIncidentFace( const b3HullData* hull, b3Vec3 refNormal, int vertexIndex );
 bool b3IsHullSupportPoint( const b3HullData* hull, b3Vec3 direction, b3Vec3 point );
+bool b3HasShallowEdge( const b3HullData* hull, int faceIndex );
+int b3FindShallowFace( const b3HullData* hull, int faceIndex, b3Vec3 point, b3Vec3 direction );
+int b3FindCenterFaces( int faceIndices[B3_MAX_CENTER_FACES], const b3HullData* hull, int faceIndex, b3Vec3 center,
+					   b3Vec3 direction );
+int b3FindSupportFaces( int faceIndices[B3_MAX_CENTER_FACES + 1], const b3HullData* hull, int touchingFace, b3Vec3 center,
+						b3Vec3 direction );
 int b3KeepDeepestCorners( b3LocalManifoldPoint points[4], int count, b3Vec3 normal, const b3LocalManifoldPoint* candidates,
 						  int candidateCount );
 b3FeaturePair b3MakeFeaturePair( b3FeatureOwner owner1, int index1, b3FeatureOwner owner2, int index2 );

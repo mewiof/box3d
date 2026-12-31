@@ -14,6 +14,7 @@
 #include "hull.h"
 #include "island.h"
 #include "joint.h"
+#include "manifold.h"
 #include "parallel_for.h"
 #include "platform.h"
 #include "recording.h"
@@ -679,6 +680,11 @@ static void b3CollideTask( int startIndex, int endIndex, int workerIndex, void* 
 			{
 				float distance = sqrtf( distSquared );
 				float slack = recycleTolerance - distance;
+				bool isFixed = bodySimA->invMass == 0.0f || bodySimB->invMass == 0.0f;
+				if ( isFixed && ( contact->flags & b3_simShallowManifold ) )
+				{
+					slack = b3MinFloat( slack, B3_SHALLOW_REUSE_DISTANCE );
+				}
 
 				// qr = inv( inv(qA0) * qB0 ) * inv(qA) * qB
 				//    = inv(qB0) * qA0 * inv(qA) * qB

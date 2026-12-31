@@ -536,6 +536,8 @@ static bool b3ComputeConvexManifold( b3World* world, int workerIndex, b3Contact*
 		}
 	}
 
+	contact->flags = geomManifold.isShallow ? contact->flags | b3_simShallowManifold : contact->flags & ~b3_simShallowManifold;
+
 	if ( geomManifold.pointCount == 0 )
 	{
 		if ( contact->manifoldCount > 0 )

@@ -70,6 +70,8 @@ enum b3ContactFlags
 
 	// Enable speculative contact points
 	b3_enableSpeculativePoints = 0x01000000,
+
+	b3_simShallowManifold = 0x02000000,
 };
 
 // A contact edge is used to connect bodies and contacts together
